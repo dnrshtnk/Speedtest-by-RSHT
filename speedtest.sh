@@ -29,6 +29,8 @@ With no options, choose a test from the menu.
 
 Options:
       --cloudflare     Run the original Cloudflare test directly
+      --server         Prepare and run an iperf3 server
+      --stop-server    Stop the server and remove its UFW rule
       --peer HOST      Test against an iperf3 server directly
       --port PORT      iperf3 port (default: 5201)
       --seconds N      Seconds per direction for iperf3 (1-30; default: 5)
@@ -49,6 +51,30 @@ EOF
 die() {
     printf 'Error: %s\n' "$*" >&2
     exit 1
+}
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then "$@"; else
+        command -v sudo >/dev/null 2>&1 || die 'root or sudo is required'
+        sudo "$@"
+    fi
+}
+
+ensure_iperf() {
+    command -v iperf3 >/dev/null 2>&1 && return
+    printf 'Installing iperf3...\n'
+    if command -v apt-get >/dev/null 2>&1; then
+        as_root apt-get update && as_root apt-get install -y iperf3 || die 'iperf3 installation failed'
+    elif command -v dnf >/dev/null 2>&1; then
+        as_root dnf install -y iperf3 || die 'iperf3 installation failed'
+    elif command -v yum >/dev/null 2>&1; then
+        as_root yum install -y iperf3 || die 'iperf3 installation failed'
+    elif command -v apk >/dev/null 2>&1; then
+        as_root apk add iperf3 || die 'iperf3 installation failed'
+    else
+        die 'install iperf3 manually: package manager not supported'
+    fi
+    command -v iperf3 >/dev/null 2>&1 || die 'iperf3 is unavailable after installation'
 }
 
 cleanup() {
@@ -78,6 +104,8 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --cloudflare) target=cloudflare; shift ;;
+        --server) target=server; shift ;;
+        --stop-server) target=stop; shift ;;
         --peer)
             [ "$#" -ge 2 ] || die "$1 needs a host"
             target=peer
@@ -109,13 +137,16 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$interactive" -eq 1 ]; then
-    printf 'Choose a test:\n  1) Cloudflare\n  2) Another server (iperf3)\nChoice [1/2]: '
+    printf 'Choose a test:\n  1) Cloudflare\n  2) Second server: test with iperf3\n  3) First server: start iperf3 server\n  4) First server: stop iperf3 and close UFW port\nChoice [1/2/3/4]: '
     IFS= read -r choice || die 'no choice entered'
     case $choice in
         1) target=cloudflare ;;
         2) target=peer ;;
-        *) die 'choose 1 or 2' ;;
+        3) target=server ;;
+        4) target=stop ;;
+        *) die 'choose 1, 2, 3 or 4' ;;
     esac
+    if [ "$target" != server ] && [ "$target" != stop ]; then
     printf 'Connection mode:\n  1) One stream\n  2) Multiple streams (4 by default)\nChoice [1/2]: '
     IFS= read -r choice || die 'no connection mode entered'
     case $choice in
@@ -131,20 +162,82 @@ if [ "$interactive" -eq 1 ]; then
         printf 'Other server IP or domain: '
         IFS= read -r peer_host || die 'no server entered'
     fi
+    fi
 fi
 
 case $streams in ''|*[!0-9]*) die 'streams must be an integer from 1 to 8' ;; esac
 [ "$streams" -ge 1 ] && [ "$streams" -le 8 ] || die 'streams must be from 1 to 8'
 
-if [ "$target" = peer ]; then
+if [ "$target" = peer ] || [ "$target" = server ] || [ "$target" = stop ]; then
+    case $peer_port in ''|*[!0-9]*) die 'port must be from 1 to 65535' ;; esac
+    [ "$peer_port" -ge 1 ] && [ "$peer_port" -le 65535 ] || die 'port must be from 1 to 65535'
+    if [ "$target" = peer ]; then
     case $peer_host in
         ''|-*|*[!A-Za-z0-9.:-]*) die 'enter a valid IP address or domain' ;;
     esac
-    case $peer_port in ''|*[!0-9]*) die 'port must be from 1 to 65535' ;; esac
     case $peer_seconds in ''|*[!0-9]*) die 'seconds must be from 1 to 30' ;; esac
-    [ "$peer_port" -ge 1 ] && [ "$peer_port" -le 65535 ] || die 'port must be from 1 to 65535'
     [ "$peer_seconds" -ge 1 ] && [ "$peer_seconds" -le 30 ] || die 'seconds must be from 1 to 30'
-    command -v iperf3 >/dev/null 2>&1 || die 'iperf3 is required for peer mode (on both servers)'
+    fi
+    if [ "$target" = stop ]; then
+        as_root sh -c '
+            state=/run/speedtest-rsht
+            [ -d "$state" ] || { echo "No server managed by this script. Older versions must be stopped manually."; exit 0; }
+            if [ -f "$state/pid" ]; then
+                read -r pid < "$state/pid"
+                case $pid in ""|*[!0-9]*) echo "Invalid PID" >&2; exit 1;; esac
+                if kill -0 "$pid" 2>/dev/null; then
+                    [ -f "$state/start" ] || { echo "Missing process identity" >&2; exit 1; }
+                    saved=$(cat "$state/start")
+                    current=$(awk "{print \$22}" "/proc/$pid/stat") || exit 1
+                    [ "$saved" = "$current" ] || { echo "PID was reused; refusing to stop it" >&2; exit 1; }
+                    cmd=$(tr "\000" " " < "/proc/$pid/cmdline") || exit 1
+                    case $cmd in *iperf3*"-s -p "*) kill "$pid" || exit 1;; *) echo "PID belongs to another process; refusing to stop it" >&2; exit 1;; esac
+                fi
+                rm -f "$state/pid"
+            fi
+            rm -f "$state/start"
+            if [ -f "$state/ufw-port" ]; then
+                read -r port < "$state/ufw-port"
+                case $port in ""|*[!0-9]*) echo "Invalid saved port" >&2; exit 1;; esac
+                ufw --force delete allow "$port/tcp" comment speedtest-rsht || exit 1
+                rm -f "$state/ufw-port"
+            fi
+            rm -f "$state/server.log"
+            rmdir "$state" || exit 1
+            echo "Server stopped; its UFW rule removed if present."
+        ' || die 'could not stop server or remove its rule'
+        exit 0
+    fi
+    ensure_iperf
+    if [ "$target" = server ]; then
+        as_root mkdir /run/speedtest-rsht || die 'server state already exists; stop it first with --stop-server'
+        if command -v ufw >/dev/null 2>&1; then
+            ufw_status=$(as_root ufw status) || die 'cannot check UFW status'
+            printf '%s\n' "$ufw_status"
+            case $ufw_status in
+                *'Status: active'*)
+                    printf 'Allowing incoming TCP port %s in UFW...\n' "$peer_port"
+                    rule_result=$(as_root ufw allow "$peer_port/tcp" comment speedtest-rsht) || die 'cannot open UFW port; run --stop-server to clean up'
+                    printf '%s\n' "$rule_result"
+                    case $rule_result in
+                        *'Skipping adding existing rule'*) printf 'Existing rule retained; it will not be deleted.\n' ;;
+                        *) printf '%s\n' "$peer_port" | as_root tee /run/speedtest-rsht/ufw-port >/dev/null ;;
+                    esac
+                    ;;
+                *'Status: inactive'*) printf 'UFW is inactive.\n' ;;
+                *) die 'cannot determine UFW status' ;;
+            esac
+        else
+            printf 'UFW is not installed; check other firewalls and provider rules.\n'
+        fi
+        printf 'Starting iperf3 on TCP port %s in the background.\n' "$peer_port"
+        as_root sh -c 'iperf3 -s -p "$1" > /run/speedtest-rsht/server.log 2>&1 & echo $! > /run/speedtest-rsht/pid' sh "$peer_port" || die 'cannot start server'
+        sleep 1
+        as_root sh -c 'read -r pid < /run/speedtest-rsht/pid; kill -0 "$pid" 2>/dev/null' || die 'server failed to start; check /run/speedtest-rsht/server.log and run --stop-server'
+        as_root sh -c 'read -r pid < /run/speedtest-rsht/pid; awk "{print \$22}" "/proc/$pid/stat" > /run/speedtest-rsht/start' || die 'cannot record server identity'
+        printf 'Stop the server and remove its rule with menu option 4 or --stop-server.\n'
+        exit 0
+    fi
 
     peer_request() {
         case $ip_version in
