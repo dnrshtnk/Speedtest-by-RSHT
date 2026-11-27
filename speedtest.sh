@@ -31,6 +31,7 @@ Options:
       --cloudflare     Run the original Cloudflare test directly
       --server         Prepare and run an iperf3 server
       --stop-server    Stop the server and remove its UFW rule
+      --install-fail2ban  Install and start Fail2ban
       --peer HOST      Test against an iperf3 server directly
       --port PORT      iperf3 port (default: 5201)
       --seconds N      Seconds per direction for iperf3 (1-30; default: 5)
@@ -77,6 +78,57 @@ ensure_iperf() {
     command -v iperf3 >/dev/null 2>&1 || die 'iperf3 is unavailable after installation'
 }
 
+install_fail2ban() {
+    if command -v fail2ban-client >/dev/null 2>&1; then
+        printf 'Fail2ban is already installed.\n'
+    elif command -v apt-get >/dev/null 2>&1; then
+        as_root apt-get update && as_root apt-get install -y fail2ban || die 'Fail2ban installation failed'
+    elif command -v dnf >/dev/null 2>&1; then
+        as_root dnf install -y fail2ban || die 'Fail2ban installation failed; check package repositories'
+    elif command -v yum >/dev/null 2>&1; then
+        as_root yum install -y fail2ban || die 'Fail2ban installation failed; check package repositories'
+    elif command -v apk >/dev/null 2>&1; then
+        as_root apk add fail2ban || die 'Fail2ban installation failed'
+    else
+        die 'install Fail2ban manually: package manager not supported'
+    fi
+    command -v fail2ban-client >/dev/null 2>&1 || die 'fail2ban-client is unavailable after installation'
+    config_path=/etc/fail2ban/jail.d/99-speedtest-rsht.local
+    if as_root test -e "$config_path"; then
+        die "configuration $config_path already exists; review it before changing it manually"
+    fi
+    as_root mkdir -p /etc/fail2ban/jail.d || die 'cannot create Fail2ban configuration directory'
+    if [ ! -f /var/log/auth.log ] && [ ! -f /var/log/secure ] && [ -d /run/systemd/system ]; then
+        ssh_backend='backend = systemd'
+    else
+        ssh_backend=''
+    fi
+    printf '[sshd]\nenabled = true\nmaxretry = 3\nfindtime = 10m\nbantime = 300m\n%s\n' "$ssh_backend" | \
+        as_root tee "$config_path" >/dev/null || die 'cannot write Fail2ban configuration'
+    as_root fail2ban-client -t || die "Fail2ban configuration is invalid; review or remove $config_path before restarting the service"
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        as_root systemctl enable fail2ban && as_root systemctl restart fail2ban || die 'failed to enable or restart Fail2ban; check its configuration and logs'
+        as_root systemctl is-active --quiet fail2ban || die 'Fail2ban service is not active'
+    elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+        as_root rc-update add fail2ban default || die 'failed to enable Fail2ban'
+        if as_root rc-service fail2ban status >/dev/null 2>&1; then
+            as_root rc-service fail2ban restart || die 'failed to restart Fail2ban; check its configuration and logs'
+        else
+            as_root rc-service fail2ban start || die 'failed to start Fail2ban; check its configuration and logs'
+        fi
+    else
+        die 'Fail2ban is installed but the service manager is unsupported; start it manually'
+    fi
+    as_root fail2ban-client status || die 'Fail2ban service is running but its client status check failed'
+    as_root fail2ban-client status sshd || die 'sshd jail is not active; check Fail2ban configuration and logs'
+    for setting in maxretry findtime bantime; do
+        actual=$(as_root fail2ban-client get sshd "$setting") || die "cannot check sshd $setting"
+        case $setting in maxretry) expected=3 ;; findtime) expected=600 ;; bantime) expected=18000 ;; esac
+        [ "$actual" = "$expected" ] || die "sshd $setting is $actual, expected $expected; check other Fail2ban configuration files"
+    done
+    printf 'SSH protection active: 3 failures within 10 minutes, ban for 300 minutes.\n'
+}
+
 cleanup() {
     if [ -n "$upload_file" ]; then
         rm -f "$upload_file"
@@ -106,6 +158,7 @@ while [ "$#" -gt 0 ]; do
         --cloudflare) target=cloudflare; shift ;;
         --server) target=server; shift ;;
         --stop-server) target=stop; shift ;;
+        --install-fail2ban) target=fail2ban; shift ;;
         --peer)
             [ "$#" -ge 2 ] || die "$1 needs a host"
             target=peer
@@ -137,16 +190,17 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$interactive" -eq 1 ]; then
-    printf 'Choose a test:\n  1) Cloudflare\n  2) Second server: test with iperf3\n  3) First server: start iperf3 server\n  4) First server: stop iperf3 and close UFW port\nChoice [1/2/3/4]: '
+    printf 'Choose an action:\n  1) Cloudflare\n  2) Second server: test with iperf3\n  3) First server: start iperf3 server\n  4) First server: stop iperf3 and close UFW port\n  5) Install and start Fail2ban\nChoice [1/2/3/4/5]: '
     IFS= read -r choice || die 'no choice entered'
     case $choice in
         1) target=cloudflare ;;
         2) target=peer ;;
         3) target=server ;;
         4) target=stop ;;
-        *) die 'choose 1, 2, 3 or 4' ;;
+        5) target=fail2ban ;;
+        *) die 'choose 1, 2, 3, 4 or 5' ;;
     esac
-    if [ "$target" != server ] && [ "$target" != stop ]; then
+    if [ "$target" != server ] && [ "$target" != stop ] && [ "$target" != fail2ban ]; then
     printf 'Connection mode:\n  1) One stream\n  2) Multiple streams (4 by default)\nChoice [1/2]: '
     IFS= read -r choice || die 'no connection mode entered'
     case $choice in
@@ -163,6 +217,11 @@ if [ "$interactive" -eq 1 ]; then
         IFS= read -r peer_host || die 'no server entered'
     fi
     fi
+fi
+
+if [ "$target" = fail2ban ]; then
+    install_fail2ban
+    exit 0
 fi
 
 case $streams in ''|*[!0-9]*) die 'streams must be an integer from 1 to 8' ;; esac
